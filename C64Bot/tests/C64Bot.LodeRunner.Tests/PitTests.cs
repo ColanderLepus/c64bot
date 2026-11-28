@@ -4,67 +4,31 @@ namespace C64Bot.LodeRunner.Tests;
 
 public class PitTests
 {
-    // Level 10 without guards, with only the gold in the box at L4 and L5 left: four rows of bricks above the box, and
-    // the ladder in column 10 beside it.
-    private const string Level10 = """
-
-                H#######
-                H      ######
-        ##########H
-                  H###### #####H##
-                P H            H
-        ##########H            H
-        ##########H#######@@   H####
-        ##########H            H
-        ##########H         ---H
-        ##      ##H       ##   H
-        ##  $$  ##H            H
-        ###########H#######H   H
-                   H       ########H
-                   H               H
-        ############################
-        """;
-
     [Fact]
-    public void AllIn_BesideALadderThreeColumnsAway_StopsAtTheLadder()
+    public void AllIn_BrickBesideHimWithARoomBelow_IsOneHole()
     {
         // Arrange
-        var state = State(Level10);
+        var state = State("""
+            @P  @
+            @@#@@
+            @   @
+            @@@@@
+            """);
+        var regions = new Regions(state);
 
         // Act
-        var pit = Single(state, new TilePosition(7, 6), Direction.Right);
-
-        // Assert: G7 from F8, G8 from F9, G9 from the ladder at F10, then a layer down, and so on.
-        Assert.Equal(
-            [
-                Dig(7, 6, 8, 5), Dig(8, 6, 9, 5), Dig(9, 6, 10, 5),
-                Dig(7, 7, 8, 6), Dig(8, 7, 9, 6), Dig(9, 7, 10, 6),
-                Dig(7, 8, 8, 7), Dig(8, 8, 9, 7),
-                Dig(7, 9, 8, 8),
-            ],
-            pit.Digs);
-        Assert.Equal(new TilePosition(7, 11), pit.LandsAt);
-        Assert.Equal([new TilePosition(7, 10)], pit.FallsPast);
-    }
-
-    [Fact]
-    public void AllIn_WithNothingToStandOnBeside_IsATriangle()
-    {
-        // Arrange
-        var state = State(Level10);
-
-        // Act
-        var pit = Single(state, new TilePosition(7, 6), Direction.Left);
+        var pits = Pit.AllIn(state, regions);
 
         // Assert
-        Assert.Equal([4, 3, 2, 1], pit.Digs.GroupBy(dig => dig.Hole.Row).Select(layer => layer.Count()));
-        Assert.Equal(
-            [new TilePosition(7, 6), new TilePosition(6, 6), new TilePosition(5, 6), new TilePosition(4, 6)],
-            pit.Digs.Take(4).Select(dig => dig.Hole));
+        var pit = Assert.Single(pits);
+        Assert.Same(regions.Of(new TilePosition(1, 0)), pit.From);
+        Assert.Same(regions.Of(new TilePosition(2, 2)), pit.To);
+        Assert.Equal([new TilePosition(2, 1)], pit.Digs.Select(dig => dig.Hole));
+        Assert.Equal(new TilePosition(2, 2), pit.Landing);
     }
 
     [Fact]
-    public void AllIn_RightBesideALadder_IsTheColumnAlone()
+    public void AllIn_BesideALadder_IsTheColumnAlone()
     {
         // Arrange
         var state = State("""
@@ -72,43 +36,116 @@ public class PitTests
             @H#@
             @H#@
             @H#@
-            @  @
+            @@ @
             @@@@
             """);
+        var regions = new Regions(state);
 
         // Act
-        var pit = Single(state, new TilePosition(2, 1), Direction.Left);
+        var pits = Pit.AllIn(state, regions);
 
-        // Assert
-        Assert.Equal([Dig(2, 1, 1, 0), Dig(2, 2, 1, 1), Dig(2, 3, 1, 2)], pit.Digs);
-        Assert.Equal(new TilePosition(2, 4), pit.LandsAt);
+        // Assert: from the top down, the lower two from the ladder.
+        var pit = Assert.Single(pits, pit => pit.To == regions.Of(new TilePosition(2, 4)));
+        Assert.Equal([new TilePosition(2, 1), new TilePosition(2, 2), new TilePosition(2, 3)], pit.Digs.Select(dig => dig.Hole));
+        Assert.Equal([new TilePosition(1, 1), new TilePosition(1, 2)], pit.Digs.Skip(1).Select(dig => dig.From));
     }
 
     [Fact]
-    public void AllIn_SolidBlockWhereItWouldGo_GoesOutTheOtherWay()
+    public void AllIn_NothingToStandOnBeside_IsATriangle()
     {
         // Arrange
         var state = State("""
-               P
-            ########
-            ####@###
-            ########
-            @@@ @@@@
+            @P     @
+            @######@
+            @######@
+            @######@
+            @      @
             @@@@@@@@
             """);
+        var regions = new Regions(state);
 
         // Act
-        var pits = Pit.AllIn(state, new LevelGraph(state)).Where(pit => pit.Top == new TilePosition(3, 1)).ToList();
+        var pits = Pit.AllIn(state, regions);
 
         // Assert
-        var pit = Assert.Single(pits);
-        Assert.Equal(Direction.Left, pit.Side);
+        var pit = Assert.Single(pits, pit => pit.To == regions.Of(new TilePosition(1, 4)));
+        Assert.Equal([3, 2, 1], pit.Digs.GroupBy(dig => dig.Hole.Row).Select(layer => layer.Count()));
+    }
+
+    // Like the small rooms of level 9: once in the room, he can dig only one of the two bricks below him, since that
+    // takes away the floor he'd stand on for the other. So the pit out goes through a wall, dug from the roof.
+    [Fact]
+    public void AllIn_ARoomTooNarrowToDigOutOf_IsWidenedFromOutside()
+    {
+        // Arrange
+        var state = State("""
+            @P       @
+            @########@
+            @##$ ####@
+            @########@
+            @########@
+            @        @
+            @@@@@@@@@@
+            """);
+        var regions = new Regions(state);
+        var room = regions.Of(new TilePosition(3, 2))!;
+
+        // Act
+        var pits = Pit.AllIn(state, regions);
+
+        // Assert
+        var pit = Assert.Single(pits, pit => pit.Through.Contains(room));
+        Assert.Same(regions.Of(new TilePosition(1, 0)), pit.From);
+        Assert.Same(regions.Of(new TilePosition(1, 5)), pit.To);
+        Assert.Contains(pit.Digs, dig => dig.Hole == new TilePosition(2, 2) || dig.Hole == new TilePosition(5, 2));
+        Assert.Contains(new TilePosition(3, 2), pit.Gold);
         Assert.Equal(6, pit.Digs.Count);
     }
 
-    private static Pit Single(GameState state, TilePosition top, Direction side) =>
-        Assert.Single(Pit.AllIn(state, new LevelGraph(state)), pit => pit.Top == top && pit.Side == side);
+    [Fact]
+    public void AllIn_SomethingUnderTheBottomHole_StepsOutOfItToTheSide()
+    {
+        // Arrange
+        var state = State("""
+            @P @@@
+            @@#  @
+            @@@@@@
+            """);
+        var regions = new Regions(state);
 
-    private static PitDig Dig(int column, int row, int fromColumn, int fromRow) =>
-        new(new TilePosition(column, row), new TilePosition(fromColumn, fromRow));
+        // Act
+        var pits = Pit.AllIn(state, regions);
+
+        // Assert
+        var pit = Assert.Single(pits);
+        Assert.Same(regions.Of(new TilePosition(3, 1)), pit.To);
+        Assert.Equal([new TilePosition(2, 1)], pit.Digs.Select(dig => dig.Hole));
+        Assert.Equal(new TilePosition(3, 1), pit.Landing);
+    }
+
+    [Fact]
+    public void AllIn_EachPit_PlaysToWhereItLands()
+    {
+        // Arrange
+        var state = State("""
+            @P       @
+            @########@
+            @##$ ####@
+            @########@
+            @########@
+            @        @
+            @@@@@@@@@@
+            """);
+        var regions = new Regions(state);
+
+        // Act
+        var pits = Pit.AllIn(state, regions);
+
+        // Assert
+        Assert.NotEmpty(pits);
+        Assert.All(pits, pit => Assert.Equal(pit.Landing, pit.Moves[^1].End.Player.Position));
+        Assert.All(pits, pit => Assert.Equal(
+            pit.Digs.Count,
+            pit.Moves.Count(move => move.Kind is MoveKind.DigLeft or MoveKind.DigRight)));
+    }
 }

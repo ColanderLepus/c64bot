@@ -27,7 +27,9 @@ internal static class RegionPicture
     private static readonly Color BoxColour = Color.FromArgb(0xD0, 0x20, 0x20);
     private static readonly Color WellColour = Color.FromArgb(0x20, 0x60, 0xE0);
 
-    public static void Save(GameState state, Regions regions, int number, string path)
+    // With pits, also their holes in yellow frames, a cyan line from where he stands to dig each hole, and each pit's
+    // letter on its bottom hole.
+    public static void Save(GameState state, Regions regions, int number, string path, IReadOnlyList<Pit>? pits = null)
     {
         using var level = new Bitmap(new MemoryStream(LevelPicture.Png(state, scale: Scale)));
         using var picture = new Bitmap(level.Width, level.Height + LegendHeight, PixelFormat.Format24bppRgb);
@@ -50,6 +52,9 @@ internal static class RegionPicture
             if (fall.Through.Count == 0)
                 Arrow(g, fall.End, -6); // straight onto the tile below: on the line between them
         }
+
+        if (pits is not null)
+            DrawPits(g, pits);
 
         using var font = new Font("Arial", 13, FontStyle.Bold, GraphicsUnit.Pixel);
         foreach (var region in regions.All)
@@ -76,6 +81,44 @@ internal static class RegionPicture
         }
 
         picture.Save(path, ImageFormat.Png);
+    }
+
+    // The letter a pit has in the list and the picture: a to z, then aa and on.
+    public static string Letter(int index) =>
+        index < 26 ? ((char)('a' + index)).ToString() : $"{(char)('a' + index / 26 - 1)}{(char)('a' + index % 26)}";
+
+    private static void DrawPits(Graphics g, IReadOnlyList<Pit> pits)
+    {
+        using var standPen = new Pen(Color.FromArgb(0x60, 0xE0, 0xE0), 2);
+        foreach (var dig in pits.SelectMany(pit => pit.Digs))
+        {
+            var (from, to) = (Centre(dig.From), Centre(dig.Hole));
+            g.DrawLine(standPen, from, new PointF(from.X + (to.X - from.X) * 0.6f, from.Y + (to.Y - from.Y) * 0.6f));
+        }
+
+        using var holePen = new Pen(Color.Yellow, 2);
+        foreach (var hole in pits.SelectMany(pit => pit.Digs).Select(dig => dig.Hole).Distinct())
+        {
+            var (left, top, width, height) = LevelPicture.TileArea(hole, Scale);
+            g.DrawRectangle(holePen, left + 2, top + 2, width - 4, height - 4);
+        }
+
+        using var font = new Font("Arial", 12, FontStyle.Bold, GraphicsUnit.Pixel);
+        foreach (var group in pits.Select((pit, i) => (pit, i)).GroupBy(pair => pair.pit.Digs[^1].Hole))
+        {
+            var label = string.Join(",", group.Select(pair => Letter(pair.i)));
+            var (left, top, width, height) = LevelPicture.TileArea(group.Key, Scale);
+            var size = g.MeasureString(label, font);
+            var (x, y) = (left + (width - size.Width) / 2, top + (height - size.Height) / 2);
+            g.FillRectangle(Brushes.Black, x, y + 1, size.Width, size.Height - 2);
+            g.DrawString(label, font, Brushes.Yellow, x, y);
+        }
+    }
+
+    private static PointF Centre(TilePosition tile)
+    {
+        var (left, top, width, height) = LevelPicture.TileArea(tile, Scale);
+        return new PointF(left + width / 2f, top + height / 2f);
     }
 
     // A colour for each region: each its own if there are enough, the biggest first; otherwise neighbours differ.

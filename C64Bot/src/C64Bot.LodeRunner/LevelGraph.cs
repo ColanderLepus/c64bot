@@ -68,8 +68,9 @@ public sealed class LevelGraph
     // Whether it's a place in the graph: the middle of a tile where something holds him.
     internal bool IsPlace(TilePosition tile) => _runs.ContainsKey(tile);
 
-    // He stands, hangs or climbs in the middle of the tile, as when a move ends there.
-    private static GameState StateAt(GameState state, Level level, TilePosition position) => new(
+    // He stands, hangs or climbs in the middle of the tile, as when a move ends there, with nothing else changed but the
+    // level.
+    internal static GameState StateAt(GameState state, Level level, TilePosition position) => new(
         level,
         new Player(position, 0, 0, Pose.Run, Direction.Right, false, null, 0, Direction.Right),
         state.Guards,

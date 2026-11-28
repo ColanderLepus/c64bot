@@ -1,169 +1,502 @@
 namespace C64Bot.LodeRunner;
 
 /// <summary>
-/// A pit the player can dig to get down through bricks: the holes, in the order he digs them, worked out from the
-/// level's layout by the owner's rule (D19).
+/// A pit: holes the player digs one after another to get from one region of a level down into another (see
+/// <see cref="Regions"/>), worked out from below and played by the game's rules.
 /// </summary>
 /// <remarks>
 /// <para>
-/// He drops down one column of bricks, at least two deep: its top brick is <see cref="Top"/>, and below its last one
-/// he falls on to <see cref="LandsAt"/>. He can only dig a brick standing beside it on the tile above, and only with the
-/// tile above it empty or dug. So to dig the column, he stands in holes in the column beside it, and to dig those, in
-/// holes in the next column out, each column a layer shallower than the one before. The pit goes out to one side
-/// (<see cref="Side"/>) until a ladder or rope gives him something to stand on at every row he digs from, or until the
-/// layers run out: beside a ladder, a pit of four layers is the column alone; with nothing to stand on, it's 4 + 3 + 2
-/// + 1 holes.
+/// He drops out of a pit through its bottom hole, the last he digs, and lands below; or, where something under the
+/// bottom hole holds him, he drops into it and steps out of it to one side. He can only dig a brick with the
+/// tile above it open, standing diagonally above it where something holds him: a floor, a ladder, a rope, or a hole
+/// with a floor under it. So from the bottom hole up, each hole needs the tile above it open, which may be another
+/// hole, and somewhere to stand, which may be another hole too, whose floor is dug only after. The pit is complete when
+/// all its holes have what they need. Every choice of where he stands is tried, and gold doesn't stop a pit, since he
+/// takes it first.
 /// </para>
 /// <para>
-/// He digs layer by layer from the top. In each layer, the hole in the column he drops down comes first, then the
-/// columns outward, since he stands on the brick he'd dig next. Once all are dug, a step toward the column drops him
-/// through. Whether it works in the game, for example whether the holes stay open long enough, only the game's rules
-/// can tell, move by move.
+/// The digs go in the order their needs give: the hole above and the one he stands in before, the floor he stands on
+/// after, the bottom hole last, and otherwise the highest first. The game's rules then play the pit from where its
+/// first dig is made: a walk to where he digs each hole, taking any gold above it first, the dig, and at the end a step
+/// over the bottom hole, which drops him through it or into it, and out of it to the side if that's the way. Only a pit
+/// that plays to the end counts, which rules out, for
+/// example, one whose holes close too soon. A pit can lead through other regions, such as a box whose wall it opens
+/// from outside, and he can step aside from one of its holes into a box beside it for its gold.
 /// </para>
 /// </remarks>
 public sealed class Pit
 {
-    private Pit(TilePosition top, Direction side, IReadOnlyList<PitDig> digs, TilePosition landsAt, IReadOnlyList<TilePosition> fallsPast)
+    // More holes than a pit worth digging has: holes close after 180 passes, and a dig takes 13 of them.
+    private const int MaxHoles = 10;
+
+    // Bigger pits through the same bottom hole than the smallest that works are only looked at up to this many more
+    // holes, for ways from other regions.
+    private const int MoreHoles = 2;
+
+    // How many steps of trying orders of the digs a pit gets before it's given up.
+    private const int MaxTries = 200;
+
+    private Pit(Region from, IReadOnlyList<Region> through, Region to, IReadOnlyList<PitDig> digs, TilePosition landing,
+        IReadOnlyList<Move> moves, IReadOnlyList<TilePosition> gold)
     {
-        Top = top;
-        Side = side;
+        From = from;
+        Through = through;
+        To = to;
         Digs = digs;
-        LandsAt = landsAt;
-        FallsPast = fallsPast;
+        Landing = landing;
+        Moves = moves;
+        Gold = gold;
     }
 
     /// <summary>
-    /// The top brick of the column he drops down.
+    /// The region he digs the first hole from.
     /// </summary>
-    public TilePosition Top { get; }
+    public Region From { get; }
 
     /// <summary>
-    /// Which side of the column he drops down the pit goes out to. He digs toward the other side.
+    /// The regions he goes through on the way, in order, such as a box the pit opens.
     /// </summary>
-    public Direction Side { get; }
+    public IReadOnlyList<Region> Through { get; }
 
     /// <summary>
-    /// The holes in the order he digs them, each with the tile he stands on to dig it.
+    /// The region he lands in.
+    /// </summary>
+    public Region To { get; }
+
+    /// <summary>
+    /// The holes in the order he digs them, each with the tile he stands on to dig it; the bottom hole last.
     /// </summary>
     public IReadOnlyList<PitDig> Digs { get; }
 
-    /// <summary>
-    /// Where he lands when he drops through the bottom of the pit.
-    /// </summary>
-    public TilePosition LandsAt { get; }
+    public TilePosition Landing { get; }
 
     /// <summary>
-    /// The tiles he falls through between the bottom of the pit and where he lands, where he takes any gold.
+    /// The moves, worked out by the game's rules from the middle of the tile where he digs the first hole, in the level
+    /// as it is at its start: the walks, the digs, and the drop.
     /// </summary>
-    public IReadOnlyList<TilePosition> FallsPast { get; }
+    public IReadOnlyList<Move> Moves { get; }
 
     /// <summary>
-    /// Works out every pit he could dig in the level as it is in this state, by the rule in the remarks.
+    /// The gold he takes on the way.
     /// </summary>
-    /// <remarks>
-    /// A pit is left out if a tile it needs isn't as it should be: a hole that isn't a brick (or is open already), a
-    /// tile he digs from that isn't somewhere he can stand (a place in the graph), or a tile above a top hole that isn't
-    /// empty. It's also left out if he'd stay in the bottom hole.
-    /// </remarks>
-    /// <param name="state">The state: its level and the holes open in it.</param>
-    /// <param name="graph">The level as a graph, for where he can stand.</param>
-    public static IReadOnlyList<Pit> AllIn(GameState state, LevelGraph graph)
+    public IReadOnlyList<TilePosition> Gold { get; }
+
+    public int Passes => Moves.Sum(move => move.Passes.Count);
+
+    /// <summary>
+    /// Works out the pits that lead from one region of the level into another, through any others: for each such way,
+    /// the one with the fewest holes.
+    /// </summary>
+    /// <param name="state">The level at its start, with its gold.</param>
+    /// <param name="regions">The level's regions, from that state.</param>
+    public static IReadOnlyList<Pit> AllIn(GameState state, Regions regions)
     {
         ArgumentNullException.ThrowIfNull(state);
-        ArgumentNullException.ThrowIfNull(graph);
+        ArgumentNullException.ThrowIfNull(regions);
         var level = state.Level;
-        var open = state.Holes.Select(hole => hole.Position).ToHashSet();
-        var pits = new List<Pit>();
-        for (var column = 0; column < Level.Width; column++)
+        var bottoms = new List<(TilePosition Bottom, TilePosition Landing, MoveKind? Exit)>();
+        for (var row = 0; row < Level.Height; row++)
         {
-            for (var top = 1; top < Level.Height; top++)
+            for (var column = 0; column < Level.Width; column++)
             {
-                if (!IsBrick(column, top) || !IsEmpty(column, top - 1))
+                var bottom = new TilePosition(column, row);
+                if (level[bottom] != Tile.Brick)
                     continue;
 
-                var layers = 0;
-                while (IsBrick(column, top + layers))
-                    layers++;
-
-                if (layers < 2 || Landing(column, top + layers) is not { } landing)
-                    continue;
-
-                foreach (var side in (Direction[])[Direction.Left, Direction.Right])
+                if (Below(bottom) is { } landing)
                 {
-                    if (Digs(column, top, layers, side == Direction.Right ? 1 : -1) is { } digs)
-                        pits.Add(new Pit(new TilePosition(column, top), side, digs, landing.At, landing.Past));
+                    bottoms.Add((bottom, landing, null));
+                }
+                else
+                {
+                    // He'd stand in the bottom hole: the ways out of it to the sides.
+                    foreach (var exit in (MoveKind[])[MoveKind.Left, MoveKind.Right])
+                    {
+                        var side = bottom with { Column = bottom.Column + (exit == MoveKind.Left ? -1 : 1) };
+                        if (side.Column is >= 0 and < Level.Width && level[side] is not (Tile.Brick or Tile.Solid)
+                            && (regions.Of(side) is not null ? side : Below(side)) is { } outside)
+                        {
+                            bottoms.Add((bottom, outside, exit));
+                        }
+                    }
                 }
             }
         }
 
-        return pits;
-
-        // The holes by the rule: how many each column out from the one he drops down has, then the order of the digs.
-        List<PitDig>? Digs(int column, int top, int layers, int step)
+        // The smallest pits first, so that the first pit found for a way has the fewest holes.
+        var pits = new Dictionary<string, Pit>();
+        var smallest = new Dictionary<TilePosition, int>();
+        for (var size = 1; size <= MaxHoles; size++)
         {
-            var depths = new List<int> { layers };
-            for (var columnsOut = 1; ; columnsOut++)
+            foreach (var (bottom, landing, exit) in bottoms)
             {
-                // He stands here to dig the column before: on the tile above the pit, and in each row down to one
-                // above the column before's last hole.
-                var x = column + step * columnsOut;
-                if (x is < 0 or >= Level.Width || !graph.IsPlace(new TilePosition(x, top - 1)))
-                    return null;
+                if (smallest.TryGetValue(bottom, out var fewest) && size > fewest + MoreHoles)
+                    continue;
 
-                var rows = depths[^1] - 1;
-                if (rows == 0 || Enumerable.Range(top, rows).All(row => level[x, row] is Tile.Ladder or Tile.Rope))
-                    break;
-
-                // Nothing to stand on there: he stands in holes, a layer shallower.
-                if (!IsEmpty(x, top - 1) || !Enumerable.Range(top, rows).All(row => IsBrick(x, row)))
-                    return null;
-
-                depths.Add(rows);
-            }
-
-            var digs = new List<PitDig>();
-            for (var layer = 0; layer < layers; layer++)
-            {
-                for (var columnsOut = 0; columnsOut < depths.Count && layer < depths[columnsOut]; columnsOut++)
+                foreach (var plan in Plans(level, bottom, landing, exit, size))
                 {
-                    digs.Add(new PitDig(
-                        new TilePosition(column + step * columnsOut, top + layer),
-                        new TilePosition(column + step * (columnsOut + 1), top + layer - 1)));
+                    if (TryAll(plan))
+                        smallest.TryAdd(bottom, size);
                 }
             }
-
-            return digs;
         }
 
-        // Where he lands, falling from below the pit's last brick, and what he falls past on the way. Null if he'd
-        // stay in the bottom hole.
-        (TilePosition At, List<TilePosition> Past)? Landing(int column, int row)
+        return
+        [
+            .. pits.Values
+                .OrderBy(pit => pit.From.Number)
+                .ThenBy(pit => pit.To.Number)
+                .ThenBy(pit => pit.Through.Count)
+                .ThenBy(pit => string.Join(' ', pit.Through.Select(region => region.Number))),
+        ];
+
+        // Plays the plan from each hole it can start with, where a place holds him, unless a pit for that way is known;
+        // and again stepping aside into a box beside it for its gold. Whether any of them played.
+        bool TryAll(Plan plan)
         {
-            var past = new List<TilePosition>();
-            for (; row < Level.Height; row++)
+            var to = regions.Of(plan.Landing)!;
+            var before = Before(plan)!;
+            var played = false;
+            for (var first = 0; first < plan.Holes.Count; first++)
             {
-                var tile = new TilePosition(column, row);
-                if (graph.IsPlace(tile))
-                    return (tile, past);
+                var stand = plan.Stands[plan.Holes[first]];
+                if (before[first] != 0 || regions.Of(stand) is not { } from)
+                    continue;
+
+                var others = plan.Stands.Values
+                    .Select(regions.Of)
+                    .OfType<Region>()
+                    .Where(region => region != from && region != to)
+                    .Distinct()
+                    .ToList();
+                if ((from == to && others.Count == 0) || pits.ContainsKey(Key(from, others, to)))
+                    continue;
+
+                var start = LevelGraph.StateAt(state, level, stand);
+                if (Play(start, plan, first, regions, []) is not { } pit)
+                    continue;
+
+                played = true;
+                Keep(pit);
+                var aside = BoxGoldBeside(plan, pit);
+                if (aside.Count > 0 && Play(start, plan, first, regions, aside) is { } stepping)
+                    Keep(stepping);
+            }
+
+            return played;
+        }
+
+        void Keep(Pit pit)
+        {
+            if (pit.From != pit.To || pit.Through.Count > 0)
+                pits.TryAdd(Key(pit.From, pit.Through, pit.To), pit);
+        }
+
+        // The gold in boxes the pit doesn't go through, where he can step aside from one of its holes, on its row.
+        List<TilePosition> BoxGoldBeside(Plan plan, Pit pit) =>
+        [
+            .. plan.Holes
+                .SelectMany(hole => (TilePosition[])[hole with { Column = hole.Column - 1 }, hole with { Column = hole.Column + 1 }])
+                .Where(tile => regions.Of(tile) is { IsBox: true } box && !pit.Through.Contains(box))
+                .SelectMany(tile => regions.Of(tile)!.Places)
+                .Where(place => level[place] == Tile.Gold)
+                .Distinct(),
+        ];
+
+        // Where he lands, falling from below the tile; null if something below it holds him there.
+        TilePosition? Below(TilePosition top)
+        {
+            for (var tile = top with { Row = top.Row + 1 }; tile.Row < Level.Height; tile = tile with { Row = tile.Row + 1 })
+            {
+                if (regions.Of(tile) is not null)
+                    return tile;
 
                 if (level[tile] is Tile.Brick or Tile.Solid)
                     return null;
+            }
 
-                past.Add(tile);
+            return null;
+        }
+    }
+
+    public override string ToString() =>
+        $"Pit from region {From.Number}{string.Concat(Through.Select(region => $" through {region.Number}"))} to " +
+        $"{To.Number}: {string.Join(", ", Digs.Select(dig => $"{dig.Hole} from {dig.From}"))}";
+
+    private static string Key(Region from, IEnumerable<Region> through, Region to) =>
+        $"{from.Number}>{string.Join(',', through.Select(region => region.Number))}>{to.Number}";
+
+    private static TilePosition Above(TilePosition tile) => tile with { Row = tile.Row - 1 };
+
+    // Every pit of this many holes out through the bottom hole, worked out from below: each hole needs the tile above
+    // it open, a brick there being another hole, and somewhere diagonally above it to stand, either something that holds
+    // him or another hole with a floor under it. A choice that needs two holes each dug before the other is dropped.
+    private static List<Plan> Plans(Level level, TilePosition bottom, TilePosition landing, MoveKind? exit, int size)
+    {
+        var plans = new List<Plan>();
+        var holes = new List<TilePosition> { bottom };
+        var stands = new Dictionary<TilePosition, TilePosition>();
+        Assign(0);
+        return plans;
+
+        // Gives the holes from this one on the tile above them and where he stands, trying each choice in turn; the
+        // holes those add get theirs in turn.
+        void Assign(int next)
+        {
+            if (holes.Count > size || Before(new Plan(bottom, landing, exit, holes, stands)) is null)
+                return;
+
+            if (next == holes.Count)
+            {
+                if (holes.Count == size)
+                    plans.Add(new Plan(bottom, landing, exit, [.. holes], new(stands)));
+                return;
+            }
+
+            var hole = holes[next];
+            var above = Above(hole);
+            var added = holes.Count;
+            if (IsBrick(above))
+            {
+                if (!holes.Contains(above))
+                    holes.Add(above);
+            }
+            else if (!IsIn(above) || level[above] is not (Tile.Empty or Tile.Gold))
+            {
+                return;
+            }
+
+            foreach (var side in (int[])[-1, 1])
+            {
+                var stand = new TilePosition(hole.Column + side, hole.Row - 1);
+                if (!IsIn(stand))
+                    continue;
+
+                var floor = stand with { Row = hole.Row };
+                var isNew = false;
+                if (IsBrick(stand))
+                {
+                    if (!IsFloor(floor))
+                        continue;
+
+                    if (!holes.Contains(stand))
+                    {
+                        holes.Add(stand);
+                        isNew = true;
+                    }
+                }
+                else if (level[stand] is not (Tile.Ladder or Tile.Rope)
+                    && (level[stand] is not (Tile.Empty or Tile.Gold) || !IsFloor(floor)))
+                {
+                    continue;
+                }
+
+                stands[hole] = stand;
+                Assign(next + 1);
+                stands.Remove(hole);
+                if (isNew)
+                    holes.RemoveAt(holes.Count - 1);
+            }
+
+            holes.RemoveRange(added, holes.Count - added);
+        }
+
+        bool IsBrick(TilePosition tile) => IsIn(tile) && level[tile] == Tile.Brick;
+
+        bool IsFloor(TilePosition tile) =>
+            tile.Row >= Level.Height || (IsIn(tile) && level[tile] is Tile.Brick or Tile.Solid or Tile.Ladder);
+
+        static bool IsIn(TilePosition tile) => tile.Column is >= 0 and < Level.Width && tile.Row is >= 0 and < Level.Height;
+    }
+
+    // For each hole, by where it is in the plan, the holes to dig before it, as bits: the one above it, the one he
+    // stands in, and for the bottom hole all the others; and the hole he stands on, after it. Null if that goes round in
+    // a circle.
+    private static int[]? Before(Plan plan)
+    {
+        var holes = plan.Holes;
+        var before = new int[holes.Count];
+        foreach (var (hole, stand) in plan.Stands)
+        {
+            var at = holes.IndexOf(hole);
+            var above = holes.IndexOf(Above(hole));
+            var standing = holes.IndexOf(stand);
+            var floor = holes.IndexOf(stand with { Row = hole.Row });
+            if (above >= 0)
+                before[at] |= 1 << above;
+            if (standing >= 0)
+                before[at] |= 1 << standing;
+            if (floor >= 0)
+                before[floor] |= 1 << at;
+        }
+
+        var bottom = holes.IndexOf(plan.Bottom);
+        for (var i = 0; i < holes.Count; i++)
+        {
+            if (i != bottom)
+                before[bottom] |= 1 << i;
+        }
+
+        var dug = 0;
+        for (var round = 0; round < holes.Count; round++)
+        {
+            var next = -1;
+            for (var i = 0; i < holes.Count && next < 0; i++)
+            {
+                if ((dug & (1 << i)) == 0 && (before[i] & ~dug) == 0)
+                    next = i;
+            }
+
+            if (next < 0)
+                return null;
+
+            dug |= 1 << next;
+        }
+
+        return before;
+    }
+
+    // The plan played by the game's rules from where he digs the first hole: in an order the needs allow, highest first,
+    // he walks to where he digs each hole, first to any gold above it, and digs it; at the end he takes the gold he
+    // steps aside for, goes back to where he dug the bottom hole, and steps over it. If a move doesn't go as planned,
+    // another order is tried. Null if none plays to the end.
+    private static Pit? Play(GameState start, Plan plan, int first, Regions regions, IReadOnlyList<TilePosition> aside)
+    {
+        var holes = plan.Holes;
+        var before = Before(plan)!;
+        var moves = new List<Move>();
+        var order = new List<TilePosition>();
+        var tries = MaxTries;
+        if (Next(start, 0) is not { } end)
+            return null;
+
+        var visited = new List<Region> { regions.Of(plan.Stands[holes[first]])! };
+        foreach (var move in moves)
+        {
+            if (regions.Of(move.End.Player.Position) is { } region && region != visited[^1])
+                visited.Add(region);
+        }
+
+        var (from, to) = (visited[0], regions.Of(plan.Landing)!);
+        var gold = Enumerable.Range(0, Level.Height)
+            .SelectMany(row => Enumerable.Range(0, Level.Width).Select(column => new TilePosition(column, row)))
+            .Where(tile => start.Level[tile] == Tile.Gold && end.Level[tile] != Tile.Gold)
+            .ToList();
+        return new Pit(
+            from,
+            [.. visited.Skip(1).Where(region => region != from && region != to).Distinct()],
+            to,
+            [.. order.Select(hole => new PitDig(hole, plan.Stands[hole]))],
+            plan.Landing,
+            moves,
+            gold);
+
+        GameState? Next(GameState state, int dug)
+        {
+            if (--tries < 0)
+                return null;
+
+            if (dug == (1 << holes.Count) - 1)
+                return Finish(state);
+
+            var choices = Enumerable.Range(0, holes.Count)
+                .Where(i => (dug & (1 << i)) == 0 && (before[i] & ~dug) == 0 && (dug != 0 || i == first))
+                .OrderBy(i => holes[i].Row)
+                .ThenBy(i => Math.Abs(holes[i].Column - plan.Bottom.Column));
+            foreach (var i in choices)
+            {
+                var (hole, stand) = (holes[i], plan.Stands[holes[i]]);
+                var count = moves.Count;
+                if (WalkTo(state, Above(hole), onlyForGold: true) is { } there
+                    && WalkTo(there, stand, onlyForGold: false) is { } atStand
+                    && Move.AllFrom(atStand).FirstOrDefault(move => move.Kind == DigTowards(stand, hole)) is { End.Alive: true } dig
+                    && dig.End.Holes.Any(open => open.Position == hole))
+                {
+                    moves.Add(dig);
+                    order.Add(hole);
+                    if (Next(dig.End, dug | (1 << i)) is { } done)
+                        return done;
+
+                    order.RemoveAt(order.Count - 1);
+                }
+
+                moves.RemoveRange(count, moves.Count - count);
             }
 
             return null;
         }
 
-        bool IsBrick(int column, int row) =>
-            column is >= 0 and < Level.Width && row is >= 0 and < Level.Height
-            && level[column, row] == Tile.Brick && !open.Contains(new TilePosition(column, row));
+        // The gold stepped aside for, back to where he dug the bottom hole, and the step over it that drops him to
+        // where he lands.
+        GameState? Finish(GameState state)
+        {
+            var count = moves.Count;
+            foreach (var gold in aside)
+            {
+                if (WalkTo(state, gold, onlyForGold: false) is not { } there)
+                    return Undo();
 
-        bool IsEmpty(int column, int row) => level[column, row] == Tile.Empty && !open.Contains(new TilePosition(column, row));
+                state = there;
+            }
+
+            var from = plan.Stands[plan.Bottom];
+            var over = from.Column > plan.Bottom.Column ? MoveKind.Left : MoveKind.Right;
+            if (WalkTo(state, from, onlyForGold: false) is not { } atStand
+                || Move.AllFrom(atStand).FirstOrDefault(move => move.Kind == over) is not { End.Alive: true } drop)
+            {
+                return Undo();
+            }
+
+            moves.Add(drop);
+            var landed = drop.End;
+            if (plan.Exit is { } exit)
+            {
+                // In the bottom hole, and out of it to the side.
+                if (landed.Player.Position != plan.Bottom
+                    || Move.AllFrom(landed).FirstOrDefault(move => move.Kind == exit) is not { End.Alive: true } outOf)
+                {
+                    return Undo();
+                }
+
+                moves.Add(outOf);
+                landed = outOf.End;
+            }
+
+            return landed.Player.Position == plan.Landing ? landed : Undo();
+
+            GameState? Undo()
+            {
+                moves.RemoveRange(count, moves.Count - count);
+                return null;
+            }
+        }
+
+        // Walks there and adds the moves; the state there, or null if he can't get there. Only for gold: there's
+        // nothing to do unless there's gold on the tile.
+        GameState? WalkTo(GameState state, TilePosition tile, bool onlyForGold)
+        {
+            if (onlyForGold && (tile.Row < 0 || state.Level[tile] != Tile.Gold))
+                return state;
+
+            if (Walk.To(state, tile) is not { } walk)
+                return null;
+
+            moves.AddRange(walk);
+            return walk.Count > 0 ? walk[^1].End : state;
+        }
+
+        static MoveKind DigTowards(TilePosition stand, TilePosition hole) =>
+            stand.Column > hole.Column ? MoveKind.DigLeft : MoveKind.DigRight;
     }
 
-    public override string ToString() =>
-        $"Pit down from {Top}, out to the {Side}, {Digs.Count} holes, landing at {LandsAt}";
+    // A pit as worked out from below, before it's played: its holes, where he stands to dig each, the bottom hole, where
+    // he lands, and the way out of the bottom hole if he stays in it.
+    private sealed record Plan(
+        TilePosition Bottom,
+        TilePosition Landing,
+        MoveKind? Exit,
+        List<TilePosition> Holes,
+        Dictionary<TilePosition, TilePosition> Stands);
 }
 
 /// <summary>

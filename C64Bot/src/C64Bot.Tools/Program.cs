@@ -11,6 +11,9 @@ using Region = C64Bot.LodeRunner.Region;
 //                     works out the regions of the level, or of each level from the first to the last, without its
 //                     guards, and saves a picture of them as pictures\regions\level<level>.png under the folder it's
 //                     run in, with a line about each level, and for a single level one about each region.
+//   pits <level> [<last>]
+//                     the same, with the pits between the regions, in pictures\pits, and for a single level a line
+//                     about each pit.
 const string CorePath = @"C:\Tools\C64\libretro\vice_x64sc_libretro.dll";
 const string DiskPath = @"C:\Emulation\ROMs\C64\Lode Runner.d64";
 
@@ -22,11 +25,12 @@ if (args is ["picture", var textFile])
     return;
 }
 
-if (args is ["regions", var firstText, .. var rest] && int.TryParse(firstText, out var first)
+if (args is [var command and ("regions" or "pits"), var firstText, .. var rest] && int.TryParse(firstText, out var first)
     && (rest is [] ? first : int.TryParse(rest[0], out var given) ? given : 0) is var last
     && first >= 1 && last >= first && last <= Level.MaxNumber)
 {
-    var folder = Path.Combine("pictures", "regions");
+    var withPits = command == "pits";
+    var folder = Path.Combine("pictures", command);
     Directory.CreateDirectory(folder);
     using var core = C64Core.Load(CorePath, DiskPath, Path.GetDirectoryName(CorePath)!, joystickPort: 2);
     var starter = GameStarter.Start(core, unlimitedLives: true);
@@ -50,15 +54,22 @@ if (args is ["regions", var firstText, .. var rest] && int.TryParse(firstText, o
         var clock = Stopwatch.StartNew();
         var regions = new Regions(state);
         var time = clock.ElapsedMilliseconds;
-        RegionPicture.Save(state, regions, number, Path.Combine(folder, $"level{number}.png"));
+        clock.Restart();
+        var pits = withPits ? Pit.AllIn(state, regions) : null;
+        var pitTime = clock.ElapsedMilliseconds;
+        RegionPicture.Save(state, regions, number, Path.Combine(folder, $"level{number}.png"), pits);
         Console.WriteLine(
             $"Level {number}: {Count(regions.All.Count, "region")} ({Count(regions.All.Count(region => region.IsBox), "box")}, " +
             $"{Count(regions.All.Count(region => region.IsWell), "well")}), {Count(regions.Falls.Count, "fall")} between " +
-            $"them, he starts in region {regions.Start?.Number.ToString() ?? "none"}; {time} ms.");
+            $"them, he starts in region {regions.Start?.Number.ToString() ?? "none"}; {time} ms" +
+            (pits is null ? "." : $"; {Count(pits.Count, "pit")} in {pitTime} ms."));
         if (first == last)
         {
             foreach (var region in regions.All)
                 Console.WriteLine($"  {Describe(region, state.Level)}");
+
+            for (var i = 0; i < (pits?.Count ?? 0); i++)
+                Console.WriteLine($"  {DescribePit(RegionPicture.Letter(i), pits![i])}");
         }
     }
 
@@ -66,10 +77,17 @@ if (args is ["regions", var firstText, .. var rest] && int.TryParse(firstText, o
     return;
 }
 
-Console.WriteLine($"Use: picture <text file>, or regions <level> [<last level>] with levels from 1 to {Level.MaxNumber}.");
+Console.WriteLine(
+    $"Use: picture <text file>, or regions or pits <level> [<last level>] with levels from 1 to {Level.MaxNumber}.");
 
 // A tile as the pictures name it: its row's letter, then its column.
 static string Name(TilePosition tile) => $"{(char)('A' + tile.Row)}{tile.Column}";
+
+static string DescribePit(string letter, Pit pit) =>
+    $"Pit {letter}: region {pit.From.Number}{string.Concat(pit.Through.Select(region => $" > {region.Number}"))} > " +
+    $"{pit.To.Number}, {Count(pit.Digs.Count, "hole")}, {pit.Passes} passes: " +
+    $"{string.Join(", ", pit.Digs.Select(dig => $"{Name(dig.Hole)} from {Name(dig.From)}"))}, landing at {Name(pit.Landing)}" +
+    $"{(pit.Gold.Count > 0 ? $"; gold {string.Join(' ', pit.Gold.Select(Name))}" : "")}.";
 
 // So many of a thing, as in "1 box" or "3 boxes".
 static string Count(int count, string thing) =>
