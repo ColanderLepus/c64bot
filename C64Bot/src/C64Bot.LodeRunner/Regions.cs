@@ -61,6 +61,13 @@ public sealed class Regions
         }
 
         Falls = falls;
+        FallsWithin =
+        [
+            .. steps
+                .Where(step => _regionOf[step.From] == _regionOf[step.To] && step.Through.Count > 0)
+                .DistinctBy(step => (step.From, step.To))
+                .Select(step => new Fall(_regionOf[step.From], _regionOf[step.To], step.From, step.To, step.Through)),
+        ];
         Start = Where(state);
         foreach (var region in regions)
         {
@@ -78,6 +85,12 @@ public sealed class Regions
     /// The falls from one region down into another, each from the place he leaves to the place he lands.
     /// </summary>
     public IReadOnlyList<Fall> Falls { get; }
+
+    /// <summary>
+    /// The falls inside regions, from one place of a region to another, where he can get back up: off an edge, or
+    /// letting go of a rope, onto a floor with a ladder back up. Gold in the air on them belongs to the region.
+    /// </summary>
+    public IReadOnlyList<Fall> FallsWithin { get; }
 
     /// <summary>
     /// The region he starts in, or lands in first if he starts in the air.

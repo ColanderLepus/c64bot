@@ -7,7 +7,8 @@ namespace C64Bot.LodeRunner;
 /// <remarks>
 /// <para>
 /// He drops out of a pit through its bottom hole, the last he digs, and lands below; or, where something under the
-/// bottom hole holds him, he drops into it and steps out of it to one side. He can only dig a brick with the
+/// bottom hole holds him, he drops into it and steps out of it to one side, or climbs down the ladder under it. He can
+/// only dig a brick with the
 /// tile above it open, standing diagonally above it where something holds him: a floor, a ladder, a rope, or a hole
 /// with a floor under it. So from the bottom hole up, each hole needs the tile above it open, which may be another
 /// hole, and somewhere to stand, which may be another hole too, whose floor is dug only after. The pit is complete when
@@ -103,7 +104,13 @@ public sealed class Pit
                 if (level[bottom] != Tile.Brick)
                     continue;
 
-                if (Below(bottom) is { } landing)
+                // A ladder right under the bottom hole holds him in it: he climbs down onto it.
+                var under = bottom with { Row = bottom.Row + 1 };
+                var onALadder = under.Row < Level.Height && level[under] == Tile.Ladder;
+                if (onALadder && regions.Of(under) is not null)
+                    bottoms.Add((bottom, under, MoveKind.Down));
+
+                if (!onALadder && Below(bottom) is { } landing)
                 {
                     bottoms.Add((bottom, landing, null));
                 }
@@ -163,13 +170,15 @@ public sealed class Pit
                 if (before[first] != 0 || regions.Of(stand) is not { } from)
                     continue;
 
+                // The way it would be, from where he stands and the gold on the way, before it's played.
                 var others = plan.Stands.Values
                     .Select(regions.Of)
                     .OfType<Region>()
                     .Where(region => region != from && region != to)
                     .Distinct()
                     .ToList();
-                if ((from == to && others.Count == 0) || pits.ContainsKey(Key(from, others, to)))
+                var gold = GoldOfItsOwn(from, GoldOnTheWay(plan));
+                if ((from == to && others.Count == 0 && gold.Count == 0) || pits.ContainsKey(Key(from, others, to, gold)))
                     continue;
 
                 var start = LevelGraph.StateAt(state, level, stand);
@@ -186,10 +195,37 @@ public sealed class Pit
             return played;
         }
 
+        // A pit is a way of its own if it leads elsewhere, or takes gold he can't walk to from where it starts.
         void Keep(Pit pit)
         {
-            if (pit.From != pit.To || pit.Through.Count > 0)
-                pits.TryAdd(Key(pit.From, pit.Through, pit.To), pit);
+            var gold = GoldOfItsOwn(pit.From, pit.Gold);
+            if (pit.From != pit.To || pit.Through.Count > 0 || gold.Count > 0)
+                pits.TryAdd(Key(pit.From, pit.Through, pit.To, gold), pit);
+        }
+
+        // Of the gold, what he can't walk to in the region: not on its places, nor in the air on a fall inside it.
+        List<TilePosition> GoldOfItsOwn(Region from, IEnumerable<TilePosition> gold) =>
+        [
+            .. gold
+                .Where(tile => regions.Of(tile) != from
+                    && !regions.FallsWithin.Any(fall => fall.From == from && fall.Through.Contains(tile)))
+                .Distinct()
+                .OrderBy(tile => (tile.Row, tile.Column)),
+        ];
+
+        // The gold the plan would take: where he stands, above the holes, and below the bottom hole down to where he
+        // lands, or out to the side.
+        IEnumerable<TilePosition> GoldOnTheWay(Plan plan)
+        {
+            var below = new List<TilePosition>();
+            var way = plan.Exit is null ? plan.Bottom : plan.Bottom with { Column = plan.Landing.Column };
+            for (var tile = way; tile.Row <= plan.Landing.Row; tile = tile with { Row = tile.Row + 1 })
+                below.Add(tile);
+
+            return plan.Stands.Values
+                .Concat(plan.Holes.Select(Above))
+                .Concat(below)
+                .Where(tile => tile.Row >= 0 && level[tile] == Tile.Gold);
         }
 
         // The gold in boxes the pit doesn't go through, where he can step aside from one of its holes, on its row.
@@ -223,8 +259,8 @@ public sealed class Pit
         $"Pit from region {From.Number}{string.Concat(Through.Select(region => $" through {region.Number}"))} to " +
         $"{To.Number}: {string.Join(", ", Digs.Select(dig => $"{dig.Hole} from {dig.From}"))}";
 
-    private static string Key(Region from, IEnumerable<Region> through, Region to) =>
-        $"{from.Number}>{string.Join(',', through.Select(region => region.Number))}>{to.Number}";
+    private static string Key(Region from, IEnumerable<Region> through, Region to, IEnumerable<TilePosition> gold) =>
+        $"{from.Number}>{string.Join(',', through.Select(region => region.Number))}>{to.Number}|{string.Join(' ', gold)}";
 
     private static TilePosition Above(TilePosition tile) => tile with { Row = tile.Row - 1 };
 

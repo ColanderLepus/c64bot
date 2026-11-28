@@ -11,4 +11,8 @@
     <ProjectReference Include="..\C64Bot.LodeRunner\C64Bot.LodeRunner.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <PackageReference Include="AutomaticGraphLayout" Version="1.1.12" />
+  </ItemGroup>
+
 </Project>

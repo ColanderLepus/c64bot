@@ -94,11 +94,10 @@ public class PitTests
         var pits = Pit.AllIn(state, regions);
 
         // Assert
-        var pit = Assert.Single(pits, pit => pit.Through.Contains(room));
+        var pit = Assert.Single(pits, pit => pit.Through.Contains(room) && pit.Gold.Contains(new TilePosition(3, 2)));
         Assert.Same(regions.Of(new TilePosition(1, 0)), pit.From);
         Assert.Same(regions.Of(new TilePosition(1, 5)), pit.To);
         Assert.Contains(pit.Digs, dig => dig.Hole == new TilePosition(2, 2) || dig.Hole == new TilePosition(5, 2));
-        Assert.Contains(new TilePosition(3, 2), pit.Gold);
         Assert.Equal(6, pit.Digs.Count);
     }
 
@@ -121,6 +120,49 @@ public class PitTests
         Assert.Same(regions.Of(new TilePosition(3, 1)), pit.To);
         Assert.Equal([new TilePosition(2, 1)], pit.Digs.Select(dig => dig.Hole));
         Assert.Equal(new TilePosition(3, 1), pit.Landing);
+    }
+
+    [Fact]
+    public void AllIn_GoldUnderABrickAboveHisOwnRegion_IsAPitBackIntoIt()
+    {
+        // Arrange: the floors above and below are one region by the ladder, and only a hole at D1 gets him past D2.
+        var state = State("""
+            @H P @
+            @H@#@@
+            @H $ @
+            @H   @
+            @@@@@@
+            """);
+        var regions = new Regions(state);
+
+        // Act
+        var pits = Pit.AllIn(state, regions);
+
+        // Assert
+        var pit = Assert.Single(pits);
+        Assert.Same(pit.From, pit.To);
+        Assert.Equal([new TilePosition(3, 2)], pit.Gold);
+    }
+
+    [Fact]
+    public void AllIn_ALadderUnderTheBottomHole_ClimbsDownOntoIt()
+    {
+        // Arrange
+        var state = State("""
+            @P  @
+            @@#@@
+            @@H@@
+            @@@@@
+            """);
+        var regions = new Regions(state);
+
+        // Act
+        var pits = Pit.AllIn(state, regions);
+
+        // Assert
+        var pit = Assert.Single(pits);
+        Assert.Equal(new TilePosition(2, 2), pit.Landing);
+        Assert.Equal(MoveKind.Down, pit.Moves[^1].Kind);
     }
 
     [Fact]
