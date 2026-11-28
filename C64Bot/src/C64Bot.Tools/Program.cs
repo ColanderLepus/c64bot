@@ -1,12 +1,16 @@
 using System.Diagnostics;
 using C64Bot.Libretro;
 using C64Bot.LodeRunner;
+using C64Bot.Tools;
+using Region = C64Bot.LodeRunner.Region;
 
 // Tools for looking at the game outside the window:
 //   picture <file>    turns a level or a state written as text (see LevelPicture) into a picture: the same name,
 //                     ending in .png, next to the text. Nothing is run.
-//   pictures <level>  plays the level without its guards with the planner, route by route, and saves a picture at the
-//                     start, after each route, and where it ends, in pictures\level<level> under the folder it's run in.
+//   regions <level> [<last>]
+//                     works out the regions of the level, or of each level from the first to the last, without its
+//                     guards, and saves a picture of them as pictures\regions\level<level>.png under the folder it's
+//                     run in, with a line about each level, and for a single level one about each region.
 const string CorePath = @"C:\Tools\C64\libretro\vice_x64sc_libretro.dll";
 const string DiskPath = @"C:\Emulation\ROMs\C64\Lode Runner.d64";
 
@@ -18,68 +22,70 @@ if (args is ["picture", var textFile])
     return;
 }
 
-if (args.Length != 2 || args[0] != "pictures" || !int.TryParse(args[1], out var number)
-    || number is < 1 or > Level.MaxNumber)
+if (args is ["regions", var firstText, .. var rest] && int.TryParse(firstText, out var first)
+    && (rest is [] ? first : int.TryParse(rest[0], out var given) ? given : 0) is var last
+    && first >= 1 && last >= first && last <= Level.MaxNumber)
 {
-    Console.WriteLine($"Use: picture <text file>, or pictures <level> with a level from 1 to {Level.MaxNumber}.");
-    return;
-}
-
-var folder = Path.Combine("pictures", $"level{number}");
-Directory.CreateDirectory(folder);
-foreach (var old in Directory.GetFiles(folder, "*.png"))
-    File.Delete(old);
-
-using var core = C64Core.Load(CorePath, DiskPath, Path.GetDirectoryName(CorePath)!, joystickPort: 2);
-var starter = GameStarter.Start(core, unlimitedLives: true);
-starter.StartLevel(new LevelDisk(DiskImage.Load(DiskPath))[number].WithoutGuards());
-GameState? state = null;
-for (var frame = 0; frame < 1200 && state is not { Alive: true, Completed: false }; frame++)
-{
-    core.RunFrame();
-    GameState.TryRead(core.SystemRam, out state);
-}
-
-if (state is null)
-{
-    Console.WriteLine("The level wasn't set up.");
-    return;
-}
-
-Save(0, "start", state);
-Console.WriteLine($"Level {number} without its guards: {state.GoldLeft} gold, he's at {Name(state.Player.Position)}.");
-for (var routes = 1; ; routes++)
-{
-    var clock = Stopwatch.StartNew();
-    var route = Route.Find(state);
-    if (route is null)
+    var folder = Path.Combine("pictures", "regions");
+    Directory.CreateDirectory(folder);
+    using var core = C64Core.Load(CorePath, DiskPath, Path.GetDirectoryName(CorePath)!, joystickPort: 2);
+    var starter = GameStarter.Start(core, unlimitedLives: true);
+    var levels = new LevelDisk(DiskImage.Load(DiskPath));
+    for (var number = first; number <= last; number++)
     {
-        Save(routes, "stuck", state, new LevelGraph(state).WithinReach(state));
+        starter.StartLevel(levels[number].WithoutGuards());
+        GameState? state = null;
+        for (var frame = 0; frame < 1200 && state is not { Alive: true, Completed: false }; frame++)
+        {
+            core.RunFrame();
+            GameState.TryRead(core.SystemRam, out state);
+        }
+
+        if (state is null)
+        {
+            Console.WriteLine($"Level {number} wasn't set up.");
+            continue;
+        }
+
+        var clock = Stopwatch.StartNew();
+        var regions = new Regions(state);
+        var time = clock.ElapsedMilliseconds;
+        RegionPicture.Save(state, regions, number, Path.Combine(folder, $"level{number}.png"));
         Console.WriteLine(
-            $"Stuck at {Name(state.Player.Position)} with {state.GoldLeft} gold left: no route found in " +
-            $"{clock.ElapsedMilliseconds} ms. Dots mark the tiles within reach.");
-        break;
+            $"Level {number}: {Count(regions.All.Count, "region")} ({Count(regions.All.Count(region => region.IsBox), "box")}, " +
+            $"{Count(regions.All.Count(region => region.IsWell), "well")}), {Count(regions.Falls.Count, "fall")} between " +
+            $"them, he starts in region {regions.Start?.Number.ToString() ?? "none"}; {time} ms.");
+        if (first == last)
+        {
+            foreach (var region in regions.All)
+                Console.WriteLine($"  {Describe(region, state.Level)}");
+        }
     }
 
-    state = route.End;
-    var digs = route.Moves.Count(move => move.Kind is MoveKind.DigLeft or MoveKind.DigRight);
-    Console.WriteLine(
-        $"Route {routes}: {clock.ElapsedMilliseconds} ms to find, {route.Passes.Count} passes, {digs} digs, " +
-        $"to {Name(state.Player.Position)}, {state.GoldLeft} gold left.");
-    if (state.Completed)
-    {
-        Save(routes, "completed", state);
-        Console.WriteLine("Completed.");
-        break;
-    }
-
-    Save(routes, $"route{routes}", state);
+    Console.WriteLine($"Pictures in {Path.GetFullPath(folder)}");
+    return;
 }
 
-Console.WriteLine($"Pictures in {Path.GetFullPath(folder)}");
+Console.WriteLine($"Use: picture <text file>, or regions <level> [<last level>] with levels from 1 to {Level.MaxNumber}.");
 
 // A tile as the pictures name it: its row's letter, then its column.
 static string Name(TilePosition tile) => $"{(char)('A' + tile.Row)}{tile.Column}";
 
-void Save(int order, string name, GameState shown, IReadOnlySet<TilePosition>? marked = null) =>
-    File.WriteAllBytes(Path.Combine(folder, $"{order:D2}-{name}.png"), LevelPicture.Png(shown, marked));
+// So many of a thing, as in "1 box" or "3 boxes".
+static string Count(int count, string thing) =>
+    count == 1 ? $"1 {thing}" : $"{count} {thing}{(thing.EndsWith('x') ? "es" : "s")}";
+
+static string Describe(Region region, Level level)
+{
+    var gold = region.Places.Where(place => level[place] == Tile.Gold).Select(Name).ToList();
+    var kind = region.IsBox ? ", a box" : region.IsWell ? ", a well" : "";
+    return $"Region {region.Number}: {Count(region.Places.Count, "place")} from {Name(region.Places[0])}{kind}" +
+        $"{(gold.Count > 0 ? $"; gold {string.Join(' ', gold)}" : "")}" +
+        $"; falls in from {Numbers(region.FallsIn.Select(fall => fall.From))}" +
+        $"; falls out to {Numbers(region.FallsOut.Select(fall => fall.To))}.";
+
+    static string Numbers(IEnumerable<Region> regions) =>
+        regions.Select(region => region.Number).Distinct().Order() is var numbers && numbers.Any()
+            ? string.Join(", ", numbers)
+            : "none";
+}

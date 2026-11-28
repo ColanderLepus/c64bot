@@ -165,6 +165,12 @@ public static class LevelPicture
         return Png(string.Join('\n', lines.Select(line => new string(line))), scale);
     }
 
+    /// <summary>
+    /// Gives where a tile is in a picture drawn at this scale, in pixels from the top left, for drawing over it.
+    /// </summary>
+    public static (int X, int Y, int Width, int Height) TileArea(TilePosition tile, int scale = 3) =>
+        ((Left + tile.Column * TileWidth) * scale, (Top + tile.Row * TileHeight) * scale, TileWidth * scale, TileHeight * scale);
+
     private static (string[] Picture, (int A, int B, int C) Colours) PictureOf(char character) => character switch
     {
         ' ' => ([], default),
